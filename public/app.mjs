@@ -919,12 +919,18 @@ async function runFullVideoExport() {
   const fps = Math.max(1, Math.min(120, Number(els.inpVideoFps.value) || state.videoFps || 24));
   state.videoFps = fps;
 
+  let encodeMode = 'bitrate';
+  let encodeRestarted = false;
   try {
     let mp4Blob = await processEntireVideo({
       videoUrl: state.videoObjectUrl,
       fps,
       bitrate,
       signal: abortCtrl.signal,
+      onEncodeMode: ({ mode }) => {
+        if (mode === 'quantizer' && encodeMode === 'bitrate' && els.videoProgress.value > 0) encodeRestarted = true;
+        encodeMode = mode;
+      },
       cleanFrameFn: (frameRgba, w, h) => cleanSingleFrameBatch(frameRgba, w, h, options),
       onProgress: ({ doneFrames, totalFrames, elapsedSec, etaSec, previewRgba, origRgba, width, height }) => {
         const pct = Math.round((doneFrames / totalFrames) * 100);
@@ -935,7 +941,10 @@ async function runFullVideoExport() {
 
         const speedFps = (doneFrames / Math.max(0.05, elapsedSec)).toFixed(1);
         const etaStr = etaSec !== null ? `残り約 ${Math.ceil(etaSec)}秒` : '計算中…';
-        els.videoProgressStatus.textContent = `${speedFps} fps 処理中 • ${etaStr}`;
+        const modeNote = encodeRestarted
+          ? 'ビットレート指定が効かない環境のため画質固定方式でやり直し中 • '
+          : '';
+        els.videoProgressStatus.textContent = `${modeNote}${speedFps} fps 処理中 • ${etaStr}`;
         els.engineStatus.textContent = `動画一括除去 ${doneFrames}/${totalFrames}`;
 
         // Live preview every 2nd frame so user can watch progress smoothly
@@ -958,8 +967,11 @@ async function runFullVideoExport() {
     const actualMbps = estDurationSec > 0 ? ((mp4Blob.size * 8) / estDurationSec / 1_000_000).toFixed(1) : null;
     els.videoProgressLabel.textContent = '書き出し完了';
     els.videoProgressPct.textContent = '100%';
-    els.videoProgressStatus.textContent = actualMbps
-      ? `${state.fileName}_cleaned.mp4 を保存しました（実測 約 ${actualMbps} Mbps）`
+    const notes = [];
+    if (actualMbps) notes.push(`実測 約 ${actualMbps} Mbps`);
+    if (encodeMode === 'quantizer') notes.push('画質固定方式');
+    els.videoProgressStatus.textContent = notes.length
+      ? `${state.fileName}_cleaned.mp4 を保存しました（${notes.join('・')}）`
       : `${state.fileName}_cleaned.mp4 を保存しました`;
     els.engineStatus.textContent = '動画MP4書き出し完了';
   } catch (err) {

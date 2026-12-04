@@ -10,6 +10,7 @@ const H264_CODEC_CANDIDATES = [
 
 /**
  * UI で選択された目標ビットレートから、固定量子化 (quantizer) モード用の QP 値を決定する。
+ * ビットレート指定が効かない環境（Windows の Media Foundation 等）でだけ使う予備の方式。
  */
 export function resolveQuantizerForBitrate(bitrate) {
   const bps = Number(bitrate) || 35_000_000;
@@ -18,7 +19,35 @@ export function resolveQuantizerForBitrate(bitrate) {
   return 16; // 高画質 (20 Mbps 相当)
 }
 
-export async function selectSupportedH264Config(width, height, fps, bitrate) {
+/** 書き出し冒頭でビットレート指定が効いているかを測る長さ（秒）。 */
+export const BITRATE_PROBE_SECONDS = 2;
+/** 実測が目標のこの割合を下回ったら「ビットレート指定が無視されている」とみなす。 */
+export const BITRATE_UNDERSHOOT_RATIO = 0.4;
+
+/**
+ * 冒頭 `frames` コマを書き出した結果の実測ビットレートが、目標を大きく下回っているかを判定する。
+ * Windows の Media Foundation H.264 などは指定を無視して約 5 Mbps に張り付く（50M 指定で目標の 1 割）。
+ * macOS の VideoToolbox は指定どおり出る（720p・50M 指定で実測 40.9 Mbps＝目標の 8 割）。
+ */
+export function shouldFallbackToQuantizer({ encodedBytes, frames, fps, targetBitrate, ratio = BITRATE_UNDERSHOOT_RATIO }) {
+  if (!(frames > 0) || !(fps > 0) || !(targetBitrate > 0)) return false;
+  const actualBps = (encodedBytes * 8) / (frames / fps);
+  return actualBps < targetBitrate * ratio;
+}
+
+async function firstSupportedConfig(configs) {
+  for (const cfg of configs) {
+    try {
+      const res = await VideoEncoder.isConfigSupported(cfg);
+      if (res.supported) return res.config || cfg;
+    } catch {
+      // 非対応の設定は飛ばす
+    }
+  }
+  return null;
+}
+
+function assertEncodableSize(width, height) {
   if (typeof VideoEncoder === 'undefined') {
     throw new Error('このブラウザ環境は WebCodecs VideoEncoder に対応していません。');
   }
@@ -27,12 +56,14 @@ export async function selectSupportedH264Config(width, height, fps, bitrate) {
   if (encW < 16 || encH < 16) {
     throw new Error(`動画サイズ (${width}×${height}) が小さすぎます。`);
   }
+  return { encW, encH };
+}
 
-  // Windows の Media Foundation H.264 エンコーダ等では VBR/CBR のビットレート指定が無視されて
-  // 低ビットレート（約 5 Mbps / QP=40 前後）へクランプされ、平坦部にブロックノイズが戻ることがある。
-  // 固定量子化（quantizer）モードが使える環境では低 QP を直接指定して高画質を確実に維持する。
-  for (const codec of H264_CODEC_CANDIDATES) {
-    const qCfg = {
+/** 固定量子化（quantizer）モードの H.264 設定。使えない環境では null。 */
+export async function selectQuantizerH264Config(width, height, fps) {
+  const { encW, encH } = assertEncodableSize(width, height);
+  return firstSupportedConfig(
+    H264_CODEC_CANDIDATES.map((codec) => ({
       codec,
       width: encW,
       height: encH,
@@ -40,22 +71,25 @@ export async function selectSupportedH264Config(width, height, fps, bitrate) {
       avc: { format: 'avc' },
       latencyMode: 'quality',
       bitrateMode: 'quantizer',
-    };
-    try {
-      const res = await VideoEncoder.isConfigSupported(qCfg);
-      if (res.supported) return res.config || qCfg;
-    } catch {
-      // 非対応プロファイルはスキップ
-    }
-  }
+    }))
+  );
+}
+
+/**
+ * ビットレート指定の H.264 設定を優先して選ぶ。ビットレート指定の設定がひとつも通らない環境では
+ * 固定量子化の設定を返す。実際に指定どおり出ているかは processEntireVideo が冒頭で測って切り替える。
+ */
+export async function selectSupportedH264Config(width, height, fps, bitrate) {
+  const { encW, encH } = assertEncodableSize(width, height);
 
   // latencyMode: 'realtime' makes Chrome's hardware H.264 encoder (VideoToolbox on macOS) ignore the
   // requested bitrate and settle around 8 Mbps at 720p, which re-introduces macroblocks into the smooth
   // gradients we just cleaned. 'quality' honours the bitrate, so try it first and keep 'realtime' only
   // as a fallback for encoders that reject 'quality'. Frame order is still checked in processEntireVideo.
+  const bitrateConfigs = [];
   for (const latencyMode of ['quality', 'realtime']) {
     for (const codec of H264_CODEC_CANDIDATES) {
-      const cfg = {
+      bitrateConfigs.push({
         codec,
         width: encW,
         height: encH,
@@ -63,15 +97,11 @@ export async function selectSupportedH264Config(width, height, fps, bitrate) {
         framerate: fps,
         avc: { format: 'avc' },
         latencyMode,
-      };
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res.supported) return res.config || cfg;
-      } catch {
-        // Try next profile
-      }
+      });
     }
   }
+  const cfg = (await firstSupportedConfig(bitrateConfigs)) || (await selectQuantizerH264Config(width, height, fps));
+  if (cfg) return cfg;
   throw new Error('利用可能な H.264 (avc1) エンコーダ設定が見つかりませんでした。');
 }
 
@@ -169,6 +199,7 @@ export async function processEntireVideo({
   bitrate = 28_000_000,
   cleanFrameFn,
   onProgress,
+  onEncodeMode,
   signal,
 }) {
   const batchVideo = document.createElement('video');
@@ -194,27 +225,45 @@ export async function processEntireVideo({
   const duration = batchVideo.duration;
   const totalFrames = Math.max(1, Math.round(duration * fps));
 
-  const encoderConfig = await selectSupportedH264Config(encW, encH, fps, bitrate);
-  const quantizer = encoderConfig.bitrateMode === 'quantizer' ? resolveQuantizerForBitrate(bitrate) : null;
-  const muxer = new Mp4VideoMuxer({ width: encW, height: encH, fps });
+  const firstConfig = await selectSupportedH264Config(encW, encH, fps, bitrate);
+  // ビットレート指定で始め、冒頭の実測が目標を大きく下回ったら固定量子化でやり直す。
+  const quantizerConfig =
+    firstConfig.bitrateMode === 'quantizer' ? firstConfig : await selectQuantizerH264Config(encW, encH, fps);
+  const probeFrames = Math.min(totalFrames, Math.max(1, Math.round(fps * BITRATE_PROBE_SECONDS)));
 
-  let encoderError = null;
-  let lastChunkTimestamp = -Infinity;
-  const encoder = new VideoEncoder({
-    output: (chunk, meta) => {
-      // The muxer writes PTS === DTS, so it needs chunks in presentation order (no B-frame reordering).
-      if (chunk.timestamp < lastChunkTimestamp) {
-        encoderError ??= new Error('エンコーダがフレームを並べ替えて出力しました（Bフレーム）。この環境では MP4 を正しく書き出せません。');
-        return;
-      }
-      lastChunkTimestamp = chunk.timestamp;
-      muxer.addEncodedChunk(chunk, meta);
-    },
-    error: (err) => {
-      encoderError = err;
-    },
-  });
-  encoder.configure(encoderConfig);
+  const startPass = (config) => {
+    const mode = config.bitrateMode === 'quantizer' ? 'quantizer' : 'bitrate';
+    const pass = {
+      mode,
+      quantizer: mode === 'quantizer' ? resolveQuantizerForBitrate(bitrate) : null,
+      muxer: new Mp4VideoMuxer({ width: encW, height: encH, fps }),
+      encodedBytes: 0,
+      error: null,
+      encoder: null,
+    };
+    let lastChunkTimestamp = -Infinity;
+    pass.encoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        // The muxer writes PTS === DTS, so it needs chunks in presentation order (no B-frame reordering).
+        if (chunk.timestamp < lastChunkTimestamp) {
+          pass.error ??= new Error('エンコーダがフレームを並べ替えて出力しました（Bフレーム）。この環境では MP4 を正しく書き出せません。');
+          return;
+        }
+        lastChunkTimestamp = chunk.timestamp;
+        pass.encodedBytes += chunk.byteLength;
+        pass.muxer.addEncodedChunk(chunk, meta);
+      },
+      error: (err) => {
+        pass.error = err;
+      },
+    });
+    pass.encoder.configure(config);
+    onEncodeMode?.({ mode, quantizer: pass.quantizer });
+    return pass;
+  };
+
+  let pass = startPass(firstConfig);
+  let probed = pass.mode === 'quantizer' || !quantizerConfig;
 
   const captureCanvas = document.createElement('canvas');
   captureCanvas.width = encW;
@@ -235,7 +284,7 @@ export async function processEntireVideo({
       if (signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      if (encoderError) throw encoderError;
+      if (pass.error) throw pass.error;
 
       // Sample safely inside frame f's presentation interval [f/fps, (f+1)/fps)
       const sampleTime = (f + 0.35) / fps;
@@ -248,7 +297,7 @@ export async function processEntireVideo({
       outCtx.putImageData(new ImageData(cleanedRgba, encW, encH), 0, 0);
 
       // Respect encoder backpressure so large videos never exhaust GPU memory
-      while (encoder.encodeQueueSize > 6) {
+      while (pass.encoder.encodeQueueSize > 6) {
         await new Promise((r) => setTimeout(r, 8));
       }
 
@@ -259,12 +308,27 @@ export async function processEntireVideo({
       });
       try {
         const encodeOpts = { keyFrame: f % keyInterval === 0 };
-        if (quantizer !== null) {
-          encodeOpts.avc = { quantizer };
+        if (pass.quantizer !== null) {
+          encodeOpts.avc = { quantizer: pass.quantizer };
         }
-        encoder.encode(vf, encodeOpts);
+        pass.encoder.encode(vf, encodeOpts);
       } finally {
         vf.close();
+      }
+
+      if (!probed && f + 1 === probeFrames) {
+        probed = true;
+        await pass.encoder.flush();
+        if (pass.error) throw pass.error;
+        if (
+          shouldFallbackToQuantizer({ encodedBytes: pass.encodedBytes, frames: probeFrames, fps, targetBitrate: bitrate })
+        ) {
+          // ビットレート指定が無視されている（Windows の Media Foundation 等）。固定量子化で頭からやり直す。
+          pass.encoder.close();
+          pass = startPass(quantizerConfig);
+          f = -1;
+          continue;
+        }
       }
 
       if (onProgress) {
@@ -285,15 +349,15 @@ export async function processEntireVideo({
       }
     }
 
-    await encoder.flush();
-    if (encoderError) throw encoderError;
-    encoder.close();
+    await pass.encoder.flush();
+    if (pass.error) throw pass.error;
+    pass.encoder.close();
 
-    const parts = muxer.finalize();
+    const parts = pass.muxer.finalize();
     return new Blob(parts, { type: 'video/mp4' });
   } catch (err) {
     try {
-      if (encoder.state !== 'closed') encoder.close();
+      if (pass.encoder.state !== 'closed') pass.encoder.close();
     } catch {
       // Ignore close error on abort
     }

@@ -12,7 +12,7 @@ import {
   runBilateralCpu,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
-import { resolveQuantizerForBitrate } from '../public/video-processor.mjs';
+import { resolveQuantizerForBitrate, shouldFallbackToQuantizer } from '../public/video-processor.mjs';
 import { normalizeVideoBufferForBrowser, remuxOriginalAudioBuffers } from '../media-helpers.mjs';
 import {
   compareSemver,
@@ -534,4 +534,18 @@ test('resolveQuantizerForBitrate maps target bitrates to low-QP quantizer preset
   assert.equal(resolveQuantizerForBitrate(50_000_000), 10);
   assert.equal(resolveQuantizerForBitrate(35_000_000), 13);
   assert.equal(resolveQuantizerForBitrate(20_000_000), 16);
+});
+
+test('shouldFallbackToQuantizer switches only when the encoder ignores the requested bitrate', () => {
+  const bytesFor = (mbps, seconds) => (mbps * 1_000_000 * seconds) / 8;
+  // Windows Media Foundation: 50M requested, ~5 Mbps measured over the 2 s probe
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: bytesFor(5, 2), frames: 48, fps: 24, targetBitrate: 50_000_000 }), true);
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: bytesFor(5, 2), frames: 48, fps: 24, targetBitrate: 20_000_000 }), true);
+  // macOS VideoToolbox: 720p measured 40.9 / 33.7 / 18.7 Mbps for 50 / 35 / 20M
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: bytesFor(40.9, 2), frames: 48, fps: 24, targetBitrate: 50_000_000 }), false);
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: bytesFor(33.7, 2), frames: 48, fps: 24, targetBitrate: 35_000_000 }), false);
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: bytesFor(18.7, 2), frames: 48, fps: 24, targetBitrate: 20_000_000 }), false);
+  // degenerate input never triggers a restart
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: 0, frames: 0, fps: 24, targetBitrate: 50_000_000 }), false);
+  assert.equal(shouldFallbackToQuantizer({ encodedBytes: 0, frames: 48, fps: 0, targetBitrate: 50_000_000 }), false);
 });
