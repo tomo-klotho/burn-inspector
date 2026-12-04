@@ -954,9 +954,13 @@ async function runFullVideoExport() {
     mp4Blob = await tryRemuxOriginalAudio(mp4Blob, state.videoSourceBlob);
 
     downloadBlob(mp4Blob, `${state.fileName}_cleaned.mp4`);
+    const estDurationSec = state.videoEl?.duration || (state.videoTotalFrames > 0 ? state.videoTotalFrames / fps : 0);
+    const actualMbps = estDurationSec > 0 ? ((mp4Blob.size * 8) / estDurationSec / 1_000_000).toFixed(1) : null;
     els.videoProgressLabel.textContent = '書き出し完了';
     els.videoProgressPct.textContent = '100%';
-    els.videoProgressStatus.textContent = `${state.fileName}_cleaned.mp4 を保存しました`;
+    els.videoProgressStatus.textContent = actualMbps
+      ? `${state.fileName}_cleaned.mp4 を保存しました（実測 約 ${actualMbps} Mbps）`
+      : `${state.fileName}_cleaned.mp4 を保存しました`;
     els.engineStatus.textContent = '動画MP4書き出し完了';
   } catch (err) {
     if (err?.name === 'AbortError') {

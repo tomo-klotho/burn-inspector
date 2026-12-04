@@ -8,6 +8,16 @@ const H264_CODEC_CANDIDATES = [
   'avc1.42001f', // Baseline L3.1
 ];
 
+/**
+ * UI で選択された目標ビットレートから、固定量子化 (quantizer) モード用の QP 値を決定する。
+ */
+export function resolveQuantizerForBitrate(bitrate) {
+  const bps = Number(bitrate) || 35_000_000;
+  if (bps >= 45_000_000) return 10; // マスター品質 (50 Mbps 相当)
+  if (bps >= 30_000_000) return 13; // スタジオ高品質 (35 Mbps 相当)
+  return 16; // 高画質 (20 Mbps 相当)
+}
+
 export async function selectSupportedH264Config(width, height, fps, bitrate) {
   if (typeof VideoEncoder === 'undefined') {
     throw new Error('このブラウザ環境は WebCodecs VideoEncoder に対応していません。');
@@ -16,6 +26,27 @@ export async function selectSupportedH264Config(width, height, fps, bitrate) {
   const encH = height & ~1;
   if (encW < 16 || encH < 16) {
     throw new Error(`動画サイズ (${width}×${height}) が小さすぎます。`);
+  }
+
+  // Windows の Media Foundation H.264 エンコーダ等では VBR/CBR のビットレート指定が無視されて
+  // 低ビットレート（約 5 Mbps / QP=40 前後）へクランプされ、平坦部にブロックノイズが戻ることがある。
+  // 固定量子化（quantizer）モードが使える環境では低 QP を直接指定して高画質を確実に維持する。
+  for (const codec of H264_CODEC_CANDIDATES) {
+    const qCfg = {
+      codec,
+      width: encW,
+      height: encH,
+      framerate: fps,
+      avc: { format: 'avc' },
+      latencyMode: 'quality',
+      bitrateMode: 'quantizer',
+    };
+    try {
+      const res = await VideoEncoder.isConfigSupported(qCfg);
+      if (res.supported) return res.config || qCfg;
+    } catch {
+      // 非対応プロファイルはスキップ
+    }
   }
 
   // latencyMode: 'realtime' makes Chrome's hardware H.264 encoder (VideoToolbox on macOS) ignore the
@@ -164,6 +195,7 @@ export async function processEntireVideo({
   const totalFrames = Math.max(1, Math.round(duration * fps));
 
   const encoderConfig = await selectSupportedH264Config(encW, encH, fps, bitrate);
+  const quantizer = encoderConfig.bitrateMode === 'quantizer' ? resolveQuantizerForBitrate(bitrate) : null;
   const muxer = new Mp4VideoMuxer({ width: encW, height: encH, fps });
 
   let encoderError = null;
@@ -226,7 +258,11 @@ export async function processEntireVideo({
         duration: frameDurationUs,
       });
       try {
-        encoder.encode(vf, { keyFrame: f % keyInterval === 0 });
+        const encodeOpts = { keyFrame: f % keyInterval === 0 };
+        if (quantizer !== null) {
+          encodeOpts.avc = { quantizer };
+        }
+        encoder.encode(vf, encodeOpts);
       } finally {
         vf.close();
       }

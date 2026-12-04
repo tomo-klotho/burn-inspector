@@ -65,14 +65,22 @@ function fullBox(type, version, flags, ...payloads) {
 }
 
 export class Mp4VideoMuxer {
-  constructor({ width, height, fps = 24 }) {
+  constructor({ width, height, fps = 24, colorSpace = null }) {
     this.width = width;
     this.height = height;
     this.fps = fps;
     this.timescale = 90000;
     this.sampleDelta = Math.max(1, Math.round(this.timescale / fps));
     this.avcCDescription = null;
+    this.colorSpace = colorSpace ? { ...colorSpace } : null;
     this.chunks = []; // { data: Uint8Array, isKey: boolean }
+  }
+
+  /**
+   * 出力MP4の colr (nclx) ボックスに書き込むカラースペース情報を設定する。
+   */
+  setColorSpace(colorSpace) {
+    this.colorSpace = colorSpace ? { ...colorSpace } : null;
   }
 
   addEncodedChunk(chunk, metadata) {
@@ -82,6 +90,12 @@ export class Mp4VideoMuxer {
         desc instanceof Uint8Array
           ? desc.slice()
           : new Uint8Array(desc instanceof ArrayBuffer ? desc : desc.buffer.slice(desc.byteOffset, desc.byteOffset + desc.byteLength));
+    }
+    if (metadata?.decoderConfig?.colorSpace && !this.colorSpace) {
+      const cs = metadata.decoderConfig.colorSpace;
+      if (typeof cs.fullRange === 'boolean') {
+        this.colorSpace = { ...cs };
+      }
     }
     const buf = new Uint8Array(chunk.byteLength);
     chunk.copyTo(buf);
@@ -230,6 +244,7 @@ export class Mp4VideoMuxer {
 
   #buildStsd() {
     const avcC = box('avcC', this.avcCDescription);
+    const colr = this.#buildColr();
     const compressorName = new Uint8Array(32); // empty pascal string
     const avc1Header = new Uint8Array([
       0, 0, 0, 0, 0, 0, // reserved
@@ -246,8 +261,24 @@ export class Mp4VideoMuxer {
       ...u16be(0x0018), // depth = 24
       0xff, 0xff, // pre_defined = -1
     ]);
-    const avc1 = box('avc1', avc1Header, avcC);
+    const avc1 = colr ? box('avc1', avc1Header, avcC, colr) : box('avc1', avc1Header, avcC);
     return fullBox('stsd', 0, 0, new Uint8Array(u32be(1)), avc1);
+  }
+
+  /**
+   * WebCodecs の VideoColorSpace 情報を ISO-BMFF colr ('nclx') ボックスに変換する。
+   */
+  #buildColr() {
+    if (!this.colorSpace || typeof this.colorSpace.fullRange !== 'boolean') return null;
+    const nclx = mapColorSpaceToNclx(this.colorSpace);
+    const payload = new Uint8Array([
+      ...ascii('nclx'),
+      ...u16be(nclx.primaries),
+      ...u16be(nclx.transfer),
+      ...u16be(nclx.matrix),
+      nclx.fullRange ? 0x80 : 0x00,
+    ]);
+    return box('colr', payload);
   }
 
   #buildTkhd(duration) {
@@ -302,6 +333,45 @@ export class Mp4VideoMuxer {
       ])
     );
   }
+}
+
+const PRIMARIES_TO_CICP = {
+  bt709: 1,
+  bt470bg: 5,
+  smpte170m: 6,
+};
+
+const TRANSFER_TO_CICP = {
+  bt709: 1,
+  smpte170m: 6,
+  // エンコーダが明示した sRGB (iec61966-2-1) は ColorSync 等でのガンマ変化を防ぐためそのまま保持する
+  'iec61966-2-1': 13,
+  linear: 8,
+  pq: 16,
+  hlg: 18,
+};
+
+const MATRIX_TO_CICP = {
+  bt709: 1,
+  fcc: 4,
+  bt470bg: 5,
+  smpte170m: 6,
+};
+
+function resolveCicpValue(value, table, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return table[value] ?? fallback;
+}
+
+function mapColorSpaceToNclx(cs) {
+  return {
+    primaries: resolveCicpValue(cs.primaries, PRIMARIES_TO_CICP, 1),
+    transfer: resolveCicpValue(cs.transfer, TRANSFER_TO_CICP, 1),
+    matrix: resolveCicpValue(cs.matrix, MATRIX_TO_CICP, 1),
+    fullRange: Boolean(cs.fullRange),
+  };
 }
 
 export { concatBytes };

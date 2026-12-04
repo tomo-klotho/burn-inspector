@@ -12,7 +12,8 @@ import {
   runBilateralCpu,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
-import { normalizeVideoBufferForBrowser } from '../media-helpers.mjs';
+import { resolveQuantizerForBitrate } from '../public/video-processor.mjs';
+import { normalizeVideoBufferForBrowser, remuxOriginalAudioBuffers } from '../media-helpers.mjs';
 import {
   compareSemver,
   checkOllamaMolmoStatus,
@@ -330,4 +331,207 @@ test('synthesizeMolmoHybridClean applies strong cleanup in segmented regions whi
   const boostIdx = (65 * w + 65) * 4;
   assert.equal(out.hybridCleanedRgba[protIdx], 220);
   assert.equal(out.hybridCleanedRgba[boostIdx], 180);
+});
+
+test('Mp4VideoMuxer writes nclx colr box when colorSpace metadata is provided', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-mp4-colr-test-'));
+  const refMp4 = path.join(tmpDir, 'ref.mp4');
+  const outMp4 = path.join(tmpDir, 'colr.mp4');
+
+  try {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'color=c=0xeeaa99:s=64x64:r=24:d=0.25',
+      '-c:v', 'libx264',
+      '-bf', '0',
+      '-pix_fmt', 'yuv420p',
+      refMp4,
+    ], { stdio: 'ignore' });
+
+    const refBuf = fs.readFileSync(refMp4);
+    const avcCIdx = refBuf.indexOf(Buffer.from('avcC'));
+    assert.ok(avcCIdx >= 4, 'avcC box found');
+    const avcCLen = refBuf.readUInt32BE(avcCIdx - 4);
+    const avcCPayload = refBuf.subarray(avcCIdx + 4, avcCIdx - 4 + avcCLen);
+
+    const pktJson = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'quiet',
+        '-select_streams', 'v:0',
+        '-show_packets',
+        '-print_format', 'json',
+        refMp4,
+      ], { encoding: 'utf8' })
+    );
+
+    const muxer = new Mp4VideoMuxer({
+      width: 64,
+      height: 64,
+      fps: 24,
+      colorSpace: {
+        primaries: 'bt709',
+        transfer: 'iec61966-2-1',
+        matrix: 'bt709',
+        fullRange: true,
+      },
+    });
+    for (const pkt of pktJson.packets) {
+      const pos = Number(pkt.pos);
+      const size = Number(pkt.size);
+      const isKey = pkt.flags?.includes('K');
+      muxer.addRawSample(refBuf.subarray(pos, pos + size), isKey, avcCPayload);
+    }
+
+    fs.writeFileSync(outMp4, concatBytes(muxer.finalize()));
+
+    const probe = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'quiet',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=color_range,color_space,color_transfer,color_primaries',
+        '-print_format', 'json',
+        outMp4,
+      ], { encoding: 'utf8' })
+    );
+    const s = probe.streams[0];
+    assert.equal(s.color_range, 'pc');
+    assert.equal(s.color_space, 'bt709');
+    assert.equal(s.color_transfer, 'iec61966-2-1');
+    assert.equal(s.color_primaries, 'bt709');
+
+    // fullRange が未確定（null）の場合は colr ボックスを出力しない
+    const muxerNoRange = new Mp4VideoMuxer({
+      width: 64,
+      height: 64,
+      fps: 24,
+      colorSpace: {
+        primaries: 'bt709',
+        transfer: 'bt709',
+        matrix: 'bt709',
+        fullRange: null,
+      },
+    });
+    for (const pkt of pktJson.packets) {
+      const pos = Number(pkt.pos);
+      const size = Number(pkt.size);
+      const isKey = pkt.flags?.includes('K');
+      muxerNoRange.addRawSample(refBuf.subarray(pos, pos + size), isKey, avcCPayload);
+    }
+    const noRangeBytes = concatBytes(muxerNoRange.finalize());
+    assert.equal(Buffer.from(noRangeBytes).indexOf(Buffer.from('colr')), -1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('remuxOriginalAudioBuffers normalizes full-range video to standard TV-range bt709', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-tv-norm-test-'));
+  const untaggedMp4 = path.join(tmpDir, 'untagged.mp4');
+  const origMp4 = path.join(tmpDir, 'orig_tv.mp4');
+  const fixedMp4 = path.join(tmpDir, 'fixed.mp4');
+
+  try {
+    // 輝度 0 と 255 を含むフルレンジ画素値のままカラータグ未設定（unknown）の H.264 MP4 を生成
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', "color=c=black:s=64x64:r=24:d=0.25,geq=lum='if(lt(Y,32),0,255)':cb=128:cr=128",
+      '-c:v', 'libx264',
+      '-bf', '0',
+      '-pix_fmt', 'yuv420p',
+      untaggedMp4,
+    ], { stdio: 'ignore' });
+
+    // 元動画は音声なし・TVレンジ bt709 として用意
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'color=c=0x808080:s=64x64:r=24:d=0.25',
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-color_range', 'tv',
+      '-colorspace', 'bt709',
+      '-color_trc', 'bt709',
+      '-color_primaries', 'bt709',
+      origMp4,
+    ], { stdio: 'ignore' });
+
+    const fixedBuf = await remuxOriginalAudioBuffers(
+      fs.readFileSync(untaggedMp4),
+      fs.readFileSync(origMp4)
+    );
+    assert.ok(fixedBuf && fixedBuf.byteLength > 0, 'TV-normalized MP4 returned');
+    fs.writeFileSync(fixedMp4, fixedBuf);
+
+    execFileSync('ffmpeg', ['-v', 'error', '-i', fixedMp4, '-f', 'null', '-']);
+    const probe = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'quiet',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=pix_fmt,color_range,color_space,color_transfer,color_primaries',
+        '-print_format', 'json',
+        fixedMp4,
+      ], { encoding: 'utf8' })
+    );
+    const s = probe.streams[0];
+    assert.equal(s.pix_fmt, 'yuv420p');
+    assert.equal(s.color_range, 'tv');
+    assert.equal(s.color_space, 'bt709');
+    assert.equal(s.color_transfer, 'bt709');
+    assert.equal(s.color_primaries, 'bt709');
+
+    // 実輝度が 0–255 から 16–235（TVレンジ）へ正しく変換されていることを確認
+    const escapedFixed = fixedMp4.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    const stats = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'quiet',
+        '-f', 'lavfi',
+        '-i', `movie='${escapedFixed}',signalstats`,
+        '-show_entries', 'frame_tags=lavfi.signalstats.YMIN,lavfi.signalstats.YMAX',
+        '-read_intervals', '%+#1',
+        '-print_format', 'json',
+      ], { encoding: 'utf8' })
+    );
+    const tags = stats.frames[0].tags;
+    const ymin = Number(tags['lavfi.signalstats.YMIN']);
+    const ymax = Number(tags['lavfi.signalstats.YMAX']);
+    assert.ok(ymin >= 14 && ymin <= 18, `expected TV YMIN ~16, got ${ymin}`);
+    assert.ok(ymax >= 233 && ymax <= 238, `expected TV YMAX ~235, got ${ymax}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('remuxOriginalAudioBuffers leaves already-tagged TV-range audio-less video untouched', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-tv-untouched-test-'));
+  const tvMp4 = path.join(tmpDir, 'tv.mp4');
+
+  try {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'color=c=0x808080:s=64x64:r=24:d=0.25',
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-bsf:v', 'h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1',
+      '-color_range', 'tv',
+      '-colorspace', 'bt709',
+      '-color_trc', 'bt709',
+      '-color_primaries', 'bt709',
+      tvMp4,
+    ], { stdio: 'ignore' });
+
+    const buf = fs.readFileSync(tvMp4);
+    const res = await remuxOriginalAudioBuffers(buf, buf);
+    assert.equal(res, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveQuantizerForBitrate maps target bitrates to low-QP quantizer presets', () => {
+  assert.equal(resolveQuantizerForBitrate(50_000_000), 10);
+  assert.equal(resolveQuantizerForBitrate(35_000_000), 13);
+  assert.equal(resolveQuantizerForBitrate(20_000_000), 16);
 });
