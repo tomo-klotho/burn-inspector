@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Burn Inspector CLI — headless batch cleanup of chromatic stripes / generation burn
-// for images and videos, using the same CPU algorithm as the web app
-// (public/compute-core.mjs). Frames are processed in parallel worker threads;
+// for images and videos, using the same algorithms as the web app: the WebGPU
+// compute shader (public/gpu-shader.mjs, via the optional `webgpu` package) or the
+// CPU implementation (public/compute-core.mjs) in parallel worker threads.
 // ffmpeg/ffprobe handle decoding and encoding.
 
 import { Worker, isMainThread, parentPort } from 'node:worker_threads';
@@ -10,7 +11,8 @@ import { promisify, parseArgs } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { runBilateralCpu, computeBurnMetrics } from '../public/compute-core.mjs';
+import { runBilateralCpu, computeBurnMetrics, flattenConnectedBackground } from '../public/compute-core.mjs';
+import { SHADER_CODE, WORKGROUP_SIZE } from '../public/gpu-shader.mjs';
 
 // ---------------------------------------------------------------------------
 // Worker thread: clean one RGBA frame.
@@ -66,12 +68,16 @@ Options:
       --bg-tolerance <v>   Tolerance for --flatten-bg (default: 16)
       --crf <n>            x264 CRF for video output (default: 14)
       --preset <name>      x264 preset (default: slow)
-  -j, --jobs <n>           Worker threads (default: CPU threads - 1)
+  -b, --backend <name>     auto | gpu | cpu (default: auto = GPU if available, else CPU)
+  -j, --jobs <n>           CPU worker threads (default: CPU threads - 1)
   -r, --recursive          Recurse into directories
       --overwrite          Overwrite existing outputs (default: skip)
       --metrics-only       Only measure stripe/chroma metrics, write nothing
       --json               Print one JSON result per file on stdout
   -h, --help               Show this help
+
+GPU: uses WebGPU through the optional npm package "webgpu" (Dawn). With --passes 2-3
+the GPU path dithers on every pass, like the web app; the CPU path dithers only on the last.
 
 Metrics: stripeScore = horizontal stripe energy, chromaStd = flat-area colour noise
 (both measured on flat 24x24 tiles; lower is cleaner).
@@ -125,6 +131,182 @@ class WorkerPool {
   }
 }
 
+// Runs the web app's WGSL shader through Dawn (npm "webgpu"). Several buffer
+// slots let upload, compute and readback of consecutive frames overlap.
+class GpuProcessor {
+  static async create(slotCount = 3) {
+    let mod;
+    try {
+      mod = await import('webgpu');
+    } catch {
+      throw new Error('npm package "webgpu" is not installed (run: npm install)');
+    }
+    Object.assign(globalThis, mod.globals);
+    const gpu = mod.create([]);
+    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('no WebGPU adapter found');
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxBufferSize: adapter.limits.maxBufferSize,
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      },
+    });
+    const module = device.createShaderModule({ code: SHADER_CODE });
+    const pipeline = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module, entryPoint: 'main' },
+    });
+    const info = adapter.info || {};
+    return new GpuProcessor(gpu, device, pipeline, slotCount, [info.description, info.device].filter(Boolean).join(' / '));
+  }
+
+  constructor(gpu, device, pipeline, slotCount, name) {
+    this.gpu = gpu; // keep the instance alive
+    this.device = device;
+    this.pipeline = pipeline;
+    this.name = name || 'WebGPU';
+    this.lostError = null;
+    device.lost.then((info) => {
+      if (info.reason !== 'destroyed') this.lostError = new Error(`GPU device lost: ${info.message}`);
+    });
+    this.free = Array.from({ length: slotCount }, () => ({ count: 0, buffers: null, bindGroup: null }));
+    this.waiters = [];
+    this.inflightLimit = slotCount * 2;
+  }
+
+  async acquire() {
+    if (this.free.length) return this.free.pop();
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  release(slot) {
+    const w = this.waiters.shift();
+    if (w) w(slot);
+    else this.free.push(slot);
+  }
+
+  allocate(slot, count) {
+    const { device } = this;
+    if (slot.buffers) Object.values(slot.buffers).forEach((b) => b.destroy());
+    const size = count * 4;
+    const mk = (usage, s = size) => device.createBuffer({ size: s, usage });
+    const b = {
+      params: mk(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 48),
+      src: mk(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      clean: mk(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
+      boost: mk(GPUBufferUsage.STORAGE),
+      map: mk(GPUBufferUsage.STORAGE),
+      stage: mk(GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
+    };
+    slot.bindGroup = device.createBindGroup({
+      layout: this.pipeline.getBindGroupLayout(0),
+      entries: [b.params, b.src, b.clean, b.boost, b.map].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+    slot.buffers = b;
+    slot.count = count;
+  }
+
+  async clean(srcRgba, width, height, opts) {
+    if (this.lostError) throw this.lostError;
+    const { radius = 32, stride = 4, lumaSigma = 5.5, chromaSigma = 5.5, dither = true, passes = 1 } = opts;
+    const count = width * height;
+    const slot = await this.acquire();
+    try {
+      if (slot.count !== count) this.allocate(slot, count);
+      const { device, pipeline } = this;
+      const b = slot.buffers;
+
+      const pbuf = new ArrayBuffer(48);
+      const u32 = new Uint32Array(pbuf);
+      const i32 = new Int32Array(pbuf);
+      const f32 = new Float32Array(pbuf);
+      const spatialSigma = radius * 0.7;
+      u32[0] = width;
+      u32[1] = height;
+      u32[2] = count;
+      i32[3] = radius;
+      i32[4] = stride;
+      u32[5] = dither ? 1 : 0;
+      f32[6] = 1 / (2 * lumaSigma * lumaSigma);
+      f32[7] = 1 / (2 * chromaSigma * chromaSigma);
+      f32[8] = 1 / (2 * spatialSigma * spatialSigma);
+      f32[9] = 14.0; // lumaBoost / chromaBoost only affect the preview maps
+      f32[10] = 24.0;
+      device.queue.writeBuffer(b.params, 0, pbuf);
+      device.queue.writeBuffer(b.src, 0, srcRgba.buffer, srcRgba.byteOffset, count * 4);
+
+      const groups = Math.ceil(count / WORKGROUP_SIZE);
+      const gx = Math.min(groups, device.limits.maxComputeWorkgroupsPerDimension);
+      const gy = Math.ceil(groups / gx);
+      const totalPasses = Math.max(1, Math.min(3, Math.round(passes)));
+
+      device.pushErrorScope('validation');
+      const enc = device.createCommandEncoder();
+      for (let p = 1; p <= totalPasses; p++) {
+        if (p > 1) enc.copyBufferToBuffer(b.clean, 0, b.src, 0, count * 4);
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, slot.bindGroup);
+        pass.dispatchWorkgroups(gx, gy);
+        pass.end();
+      }
+      enc.copyBufferToBuffer(b.clean, 0, b.stage, 0, count * 4);
+      device.queue.submit([enc.finish()]);
+      const err = await device.popErrorScope();
+      if (err) throw new Error(`WebGPU validation failed: ${err.message}`);
+
+      await b.stage.mapAsync(GPUMapMode.READ);
+      const out = new Uint8ClampedArray(b.stage.getMappedRange().slice(0));
+      b.stage.unmap();
+      return out;
+    } finally {
+      this.release(slot);
+    }
+  }
+
+  // Same contract as WorkerPool.run().
+  async run({ buf, width, height, opts, metrics }) {
+    const src = new Uint8ClampedArray(buf);
+    let cleaned = await this.clean(src, width, height, opts);
+    if (opts.flattenBg) cleaned = flattenConnectedBackground(cleaned, width, height, opts.bgTolerance);
+    const before = metrics ? computeBurnMetrics(src, width, height) : null;
+    const after = metrics ? computeBurnMetrics(cleaned, width, height) : null;
+    return { buf: cleaned.buffer, before, after };
+  }
+
+  async close() {
+    this.device.destroy();
+  }
+}
+
+class CpuProcessor {
+  constructor(jobs) {
+    this.pool = new WorkerPool(jobs);
+    this.name = `CPU x${jobs}`;
+    this.inflightLimit = jobs * 2;
+  }
+
+  run(task, transfer) {
+    return this.pool.run(task, transfer);
+  }
+
+  close() {
+    return this.pool.close();
+  }
+}
+
+async function createProcessor(cfg) {
+  if (cfg.backend !== 'cpu') {
+    try {
+      return await GpuProcessor.create();
+    } catch (err) {
+      if (cfg.backend === 'gpu') fail(`GPU backend unavailable: ${err.message}`);
+      console.error(`burn-cli: GPU unavailable (${err.message}); using CPU`);
+    }
+  }
+  return new CpuProcessor(cfg.jobs);
+}
+
 function fail(msg) {
   console.error(`burn-cli: ${msg}`);
   process.exit(2);
@@ -153,6 +335,7 @@ function parseCli() {
       'bg-tolerance': { type: 'string', default: '16' },
       crf: { type: 'string', default: '14' },
       preset: { type: 'string', default: 'slow' },
+      backend: { type: 'string', short: 'b', default: 'auto' },
       jobs: { type: 'string', short: 'j' },
       recursive: { type: 'boolean', short: 'r', default: false },
       overwrite: { type: 'boolean', default: false },
@@ -166,7 +349,9 @@ function parseCli() {
     process.exit(values.help ? 0 : 1);
   }
   const cpus = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
+  if (!['auto', 'gpu', 'cpu'].includes(values.backend)) fail(`invalid --backend: ${values.backend}`);
   return {
+    backend: values.backend,
     inputs: positionals,
     outDir: values['out-dir'] ? path.resolve(values['out-dir']) : null,
     suffix: values.suffix,
@@ -407,7 +592,7 @@ async function processVideo(file, cfg, pool) {
   const afterList = [];
   const results = new Map();
   const tasks = [];
-  const maxInflight = cfg.jobs * 2;
+  const maxInflight = cfg.metricsOnly ? 8 : pool.inflightLimit;
   let submitted = 0;
   let written = 0;
   let cur = new ArrayBuffer(frameBytes);
@@ -524,7 +709,8 @@ async function main() {
   const files = await collectInputs(cfg.inputs, cfg.recursive, cfg.suffix);
   if (!files.length) fail('no image or video files found');
 
-  const pool = cfg.metricsOnly ? null : new WorkerPool(cfg.jobs);
+  const pool = cfg.metricsOnly ? null : await createProcessor(cfg);
+  if (pool && !cfg.json) console.error(`burn-cli: backend ${pool.name}`);
   const images = files.filter((f) => IMAGE_EXT.has(path.extname(f).toLowerCase()));
   const videos = files.filter((f) => VIDEO_EXT.has(path.extname(f).toLowerCase()));
   let failed = 0;
@@ -533,6 +719,7 @@ async function main() {
     let result;
     try {
       result = await fn(file, cfg, pool);
+      if (pool && !result.skipped) result.backend = pool.name;
     } catch (err) {
       failed++;
       result = { error: String(err && err.message || err) };
@@ -540,9 +727,10 @@ async function main() {
     report(cfg, file, result);
   };
 
-  // Images: several at once (each is one worker task). Videos: one at a time, all workers.
+  // Images: several at once (each is one processor task). Videos: one at a time, whole processor.
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(cfg.jobs, images.length) }, async () => {
+  const imageConcurrency = pool ? Math.ceil(pool.inflightLimit / 2) : cfg.jobs;
+  await Promise.all(Array.from({ length: Math.min(imageConcurrency, images.length) }, async () => {
     while (next < images.length) await handle(images[next++], processImage);
   }));
   for (const v of videos) await handle(v, processVideo);

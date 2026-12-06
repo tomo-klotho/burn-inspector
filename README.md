@@ -28,7 +28,7 @@ npm start
 
 ### コマンドライン（CLI）で一括処理
 
-ブラウザを使わず、画像・動画をまとめて除去できます。Webアプリと同じ除去アルゴリズム（`public/compute-core.mjs` のCPU実装）を、CPUスレッド数ぶんのワーカーで並列実行します。`ffmpeg` / `ffprobe` が必要です（PATH上、または `FFMPEG_PATH` / `FFPROBE_PATH` で指定）。
+ブラウザを使わず、画像・動画をまとめて除去できます。Webアプリと同じ WebGPU シェーダー（`public/gpu-shader.mjs`）を Node から GPU で実行し、GPU が使えない環境では CPU 実装（`public/compute-core.mjs`）をCPUスレッド数ぶんのワーカーで並列実行します。`ffmpeg` / `ffprobe` が必要です（PATH上、または `FFMPEG_PATH` / `FFPROBE_PATH` で指定）。GPU 処理には任意依存の npm パッケージ `webgpu`（Dawn）を使うので、初回は `npm install` を実行してください。
 
 ```bash
 # ファイル・フォルダを指定（出力は入力と同じ場所に <名前>_clean.png / _clean.mp4）
@@ -50,7 +50,9 @@ npm run cli -- --help
 - 色空間タグ（bt709 など）付きの動画は同じ行列で変換・タグ付けし、タグなしの動画はタグなしのまま出力して、元と同じ色で解釈されるようにします。
 - 主なオプション：`-p/--passes`（1〜3）、`--radius`、`--chroma-sigma`、`--luma-sigma`、`--no-dither`、`--flatten-bg`、`--crf`（既定 14）、`--preset`（既定 slow）、`-j/--jobs`、`--overwrite`。すべての一覧は `--help` で確認できます。
 - 既存の出力ファイルは `--overwrite` を付けない限りスキップします。フォルダ指定時は、名前が `_clean` で終わるファイルを入力から除きます。
-- CPU処理のため、WebGPU 版より遅くなります（目安：480×704 の動画で約1フレーム/秒、8スレッドCPU）。
+- `-b/--backend` で `auto`（既定：GPU、使えなければ CPU）／`gpu`／`cpu` を選べます。GPU と CPU の出力差は最大 1/255（浮動小数点の丸め）です。
+- 処理速度の目安（480×832 の動画）：GPU（RTX 3060 Ti）で約43フレーム/秒、CPU（8スレッド）で約1フレーム/秒。
+- 反復パス（`-p 2〜3`）では、GPU は Webアプリと同じく毎パスでディザを加え、CPU は最終パスのみに加えます。
 
 ### macOSアプリ（Electron）としてビルド
 
@@ -88,6 +90,7 @@ public/
   mp4-muxer.mjs                     # 依存ゼロの H.264 MP4 マルチプレクサ
   molmo3-client.mjs                 # Ollama Molmo 3 連携・COCO RLE デコーダ・局所合成
   compute-worker.mjs                # WebGPU コンピュート + CPU フォールバック
+  gpu-shader.mjs                    # WGSL シェーダー（Webアプリ・CLI 共通）
   compute-core.mjs                  # 検出・除去アルゴリズム本体（CPU実装）
 cli/burn-cli.mjs                    # コマンドライン一括処理（画像・動画、ワーカー並列）
 electron/                           # Electron メインプロセス / preload
