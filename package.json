@@ -8,6 +8,7 @@
   "description": "Local-first AI chromatic stripe & generation-burn inspector and cleanser for images and videos",
   "scripts": {
     "start": "node server.mjs",
+    "cli": "node cli/burn-cli.mjs",
     "electron": "electron .",
     "build:mac": "electron-packager . \"Burn Inspector\" --platform=darwin --arch=arm64 --no-asar --app-bundle-id=com.antigravity.burn-inspector --app-category-type=public.app-category.graphics-design --icon=build/icon.icns --out=dist --overwrite --ignore=\"^/(dist|test|build|public/samples)\" && codesign --force --deep --sign - \"dist/Burn Inspector-darwin-arm64/Burn Inspector.app\"",
     "test": "node --test test/compute-core.test.mjs"

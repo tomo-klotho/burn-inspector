@@ -26,6 +26,32 @@ npm start
 # → http://127.0.0.1:4187
 ```
 
+### コマンドライン（CLI）で一括処理
+
+ブラウザを使わず、画像・動画をまとめて除去できます。Webアプリと同じ除去アルゴリズム（`public/compute-core.mjs` のCPU実装）を、CPUスレッド数ぶんのワーカーで並列実行します。`ffmpeg` / `ffprobe` が必要です（PATH上、または `FFMPEG_PATH` / `FFPROBE_PATH` で指定）。
+
+```bash
+# ファイル・フォルダを指定（出力は入力と同じ場所に <名前>_clean.png / _clean.mp4）
+node cli/burn-cli.mjs input.png video.mp4 ./frames/
+
+# しつこい縞は2パス、出力先を指定、フォルダは再帰的に
+node cli/burn-cli.mjs -p 2 -o ./cleaned -r ./inputs/
+
+# 縞スコアの計測だけ（何も書き出さない）／ JSON で結果を出力
+node cli/burn-cli.mjs --metrics-only ./inputs/
+node cli/burn-cli.mjs --json input.png
+
+# npm 経由でも可
+npm run cli -- --help
+```
+
+- 画像（png / webp / jpg / bmp / tif）は PNG（透過があれば RGBA）で、動画（mp4 / webm / mov / m4v / mkv / avi）は H.264 MP4 で書き出します。
+- 動画の音声は MP4 に入る形式（AAC / MP3 など）ならそのままコピーし、それ以外（Opus など）は AAC 192kbps に変換します。
+- 色空間タグ（bt709 など）付きの動画は同じ行列で変換・タグ付けし、タグなしの動画はタグなしのまま出力して、元と同じ色で解釈されるようにします。
+- 主なオプション：`-p/--passes`（1〜3）、`--radius`、`--chroma-sigma`、`--luma-sigma`、`--no-dither`、`--flatten-bg`、`--crf`（既定 14）、`--preset`（既定 slow）、`-j/--jobs`、`--overwrite`。すべての一覧は `--help` で確認できます。
+- 既存の出力ファイルは `--overwrite` を付けない限りスキップします。フォルダ指定時は、名前が `_clean` で終わるファイルを入力から除きます。
+- CPU処理のため、WebGPU 版より遅くなります（目安：480×704 の動画で約1フレーム/秒、8スレッドCPU）。
+
 ### macOSアプリ（Electron）としてビルド
 
 ```bash
@@ -63,6 +89,7 @@ public/
   molmo3-client.mjs                 # Ollama Molmo 3 連携・COCO RLE デコーダ・局所合成
   compute-worker.mjs                # WebGPU コンピュート + CPU フォールバック
   compute-core.mjs                  # 検出・除去アルゴリズム本体（CPU実装）
+cli/burn-cli.mjs                    # コマンドライン一括処理（画像・動画、ワーカー並列）
 electron/                           # Electron メインプロセス / preload
 media-helpers.mjs                   # ffprobe FPS検出・ffmpeg 音声無劣化リマックス（任意）
 server.mjs                          # ローカル配信用の最小サーバー
